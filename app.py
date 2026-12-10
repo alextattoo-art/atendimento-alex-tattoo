@@ -14,6 +14,7 @@ import threading
 import unicodedata
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -46,8 +47,14 @@ ALERT_WHATSAPP_NUMBER = os.getenv("ALERT_WHATSAPP_NUMBER", "")
 
 def load_state():
     if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    return {"conversations": {}, "processed": [], "appointments": []}
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    else:
+        state = {}
+    state.setdefault("conversations", {})
+    state.setdefault("processed", [])
+    state.setdefault("appointments", [])
+    state.setdefault("alerts", [])
+    return state
 
 
 def save_state(state):
@@ -92,6 +99,55 @@ def parse_schedule(text):
     return f"{label} às {hour:02d}:{minute:02d}"
 
 
+WEEKDAYS = {"terça-feira": 1, "quinta-feira": 3, "sábado": 5}
+
+
+def schedule_date(schedule, today=None):
+    """Data da próxima ocorrência do dia/horário escolhido (ex.: sábado às 15:00)."""
+    if not schedule:
+        return None
+    label, _, hm = schedule.partition(" às ")
+    if label not in WEEKDAYS or ":" not in hm:
+        return None
+    today = today or date.today()
+    hour, minute = (int(x) for x in hm.split(":"))
+    delta = (WEEKDAYS[label] - today.weekday()) % 7
+    candidate = today + timedelta(days=delta)
+    if delta == 0 and datetime.combine(candidate, time(hour, minute)) <= datetime.now():
+        candidate += timedelta(days=7)
+    return candidate.isoformat()
+
+
+def schedule_taken(state, schedule, sched_date, exclude_key=None):
+    """Agenda sem choque: horário já agendado (ou em confirmação) por outro cliente."""
+    for appt in state.get("appointments", []):
+        if appt.get("status", "active") == "active" and appt.get("schedule") == schedule \
+                and appt.get("date") == sched_date:
+            if exclude_key and f"{appt.get('channel')}:{appt.get('client')}" == exclude_key:
+                continue
+            return True
+    for key, conv in state.get("conversations", {}).items():
+        if key == exclude_key:
+            continue
+        if conv.get("step") in ("name", "payment", "awaiting_deposit", "done") \
+                and conv.get("schedule") == schedule and conv.get("schedule_date") == sched_date:
+            return True
+    return False
+
+
+AFTERCARE = ("Cuidados pós-tatuagem: mantenha o curativo pelo tempo orientado, lave com água e "
+             "sabão neutro sem esfregar, seque com papel toalha, hidrate com a pomada indicada, "
+             "não coce nem tire casquinhas, evite sol, piscina, mar e sauna durante a cicatrização.")
+
+
+def wants_human(text):
+    normalized = unicodedata.normalize("NFKD", (text or "").lower())
+    normalized = "".join(c for c in normalized if not unicodedata.combining(c))
+    return any(w in normalized for w in (
+        "falar com humano", "falar com o alex", "falar com alex", "atendente humano",
+        "falar com uma pessoa", "quero falar com voce", "reclamacao", "reclamar"))
+
+
 def is_quote_request(text):
     """O agente só atua quando a pessoa fala em orçamento de tatuagem."""
     normalized = unicodedata.normalize("NFKD", (text or "").lower())
@@ -105,22 +161,47 @@ def handle_message(channel, user_id, text, has_image=False):
     with LOCK:
         state = load_state()
         conv = state["conversations"].get(key)
-        if conv is not None and conv.get("step") == "done" and is_quote_request(text):
+        follow_up = any(w in (text or "").lower() for w in
+                        ("cuidados", "pós-tatuagem", "pos-tatuagem", "cancelar", "remarcar", "desmarcar"))
+        if conv is not None and conv.get("step") == "done" and is_quote_request(text) and not follow_up:
             conv = state["conversations"][key] = {"step": "start"}
         if conv is None:
             if not is_quote_request(text):
                 return None
             conv = state["conversations"][key] = {"step": "start"}
-        reply = next_reply(conv, text or "", has_image)
+        reply = next_reply(conv, text or "", has_image, state, key)
+        if conv.pop("human_alert", None):
+            alert = {"type": "human_handoff", "channel": channel, "client": user_id,
+                     "name": conv.get("client_name", ""), "message": text or "",
+                     "at": datetime.now().isoformat(timespec="seconds")}
+            state.setdefault("alerts", []).append(alert)
+            msg = f"🚨 Cliente pediu falar com você/Alex ({channel}, {conv.get('client_name') or user_id}): {text}"
+            print(f"[alerta Alex] {msg}")
+            if ALERT_WHATSAPP_NUMBER:
+                try:
+                    send_whatsapp(ALERT_WHATSAPP_NUMBER, msg)
+                except Exception as exc:
+                    print(f"falha no alerta: {exc}")
+        # sincroniza cancelamento/remarcação no agendamento já registrado
+        for appt in state.get("appointments", []):
+            if appt.get("channel") == channel and appt.get("client") == user_id and appt.get("status", "active") == "active":
+                if conv.get("step") == "cancelled":
+                    appt["status"] = "cancelled"
+                elif conv.get("step") == "done" and conv.get("schedule"):
+                    appt["schedule"] = conv["schedule"]
+                    appt["date"] = conv.get("schedule_date")
+                    appt["name"] = conv.get("client_name", appt.get("name", ""))
         if conv.get("step") == "done" and not conv.get("alerted"):
             conv["alerted"] = True
             appointment = {
-                "channel": channel, "client": user_id,
+                "channel": channel, "client": user_id, "name": conv.get("client_name", ""),
                 "schedule": conv.get("schedule", "dia/horário a confirmar"),
+                "date": conv.get("schedule_date"), "status": "active",
                 "price": conv.get("price"), "description": conv.get("description", ""),
             }
             state.setdefault("appointments", []).append(appointment)
-            alert = (f"🔔 Cliente agendado! {appointment['schedule']}. "
+            alert = (f"🔔 Cliente agendado! {appointment['name'] or user_id} — {appointment['schedule']}"
+                     f"{' (' + appointment['date'] + ')' if appointment['date'] else ''}. "
                      f"Valor: {money(appointment['price'] or 0)} (sinal de 50% recebido). "
                      f"Canal: {channel}.")
             print(f"[alerta Alex] {alert}")
@@ -133,14 +214,46 @@ def handle_message(channel, user_id, text, has_image=False):
         return reply
 
 
-def next_reply(conv, text, has_image):
+def next_reply(conv, text, has_image, state=None, key=None):
     t = text.lower().strip()
     step = conv.get("step", "start")
+    state = state if state is not None else {"conversations": {}, "appointments": []}
+
+    if wants_human(text):
+        conv["human_alert"] = True
+        return ("Entendido! Já avisei o Alex para falar com você por aqui. "
+                "Assim que ele puder, responde nesta conversa.")
+    if any(w in t for w in ("cuidados", "pos-tatuagem", "pós-tatuagem", "cicatriz")):
+        return AFTERCARE
+    if step == "done" and any(w in t for w in ("cancelar", "cancela", "desmarcar")):
+        conv["step"] = "cancelled"
+        return ("Seu agendamento foi cancelado por aqui. Sobre o sinal já pago, o Alex confirma "
+                "com você as condições. Se quiser, é só pedir um novo orçamento.")
+    if step in ("done", "reschedule") and any(w in t for w in ("remarcar", "remarca", "trocar o horario", "trocar o horário", "mudar o horario", "mudar o horário")):
+        schedule = parse_schedule(text)
+        if not schedule:
+            conv["step"] = "reschedule"
+            return f"Claro! Para qual dia e horário você quer remarcar? Atendemos {SERVICE_DAYS}."
+        sched_date = schedule_date(schedule)
+        if schedule_taken(state, schedule, sched_date, exclude_key=key):
+            conv["step"] = "reschedule"
+            return f"A agenda está completa nesse horário ({schedule}). Você pode escolher outro dia/horário, por favor: {SERVICE_DAYS}."
+        conv.update(step="done", schedule=schedule, schedule_date=sched_date)
+        return f"Remarcado! Seu novo horário é {schedule}. O sinal já pago continua valendo."
+    if step == "reschedule":
+        schedule = parse_schedule(text)
+        if not schedule:
+            return f"Me confirma o novo dia e horário, por favor: atendemos {SERVICE_DAYS}. Exemplo: sábado às 15h."
+        sched_date = schedule_date(schedule)
+        if schedule_taken(state, schedule, sched_date, exclude_key=key):
+            return f"A agenda está completa nesse horário ({schedule}). Você pode escolher outro dia/horário, por favor: {SERVICE_DAYS}."
+        conv.update(step="done", schedule=schedule, schedule_date=sched_date)
+        return f"Remarcado! Seu novo horário é {schedule}. O sinal já pago continua valendo."
 
     if step == "start":
         conv["step"] = "collect"
         if parse_size_cm(text) or has_image:
-            return next_reply(conv, text, has_image)
+            return next_reply(conv, text, has_image, state, key)
         return ("Olá! Sou o atendimento automatizado do Alex Tattoo. "
                 "Para fazer seu orçamento, me manda: a referência da tatuagem, "
                 "o tamanho aproximado em centímetros e a parte do corpo.")
@@ -174,10 +287,15 @@ def next_reply(conv, text, has_image):
                     "Você prefere pagar via Pix ou em espécie?")
         schedule = parse_schedule(text)
         if schedule:
-            conv.update(step="payment", schedule=schedule)
+            sched_date = schedule_date(schedule)
+            if schedule_taken(state, schedule, sched_date, exclude_key=key):
+                conv["step"] = "schedule"
+                return (f"A agenda está completa nesse horário ({schedule}). Você pode escolher outro dia/horário. "
+                        f"Me passa outro dia/horário, por favor: {SERVICE_DAYS}.")
+            conv.update(step="name", schedule=schedule, schedule_date=sched_date)
             return (f"Perfeito, {schedule}! Para confirmar o agendamento, o sinal é de "
                     f"{money(price * DEPOSIT_RATE)} (50% de {money(price)}), e o restante fica "
-                    "para o dia da tatuagem. Você prefere pagar via Pix ou em espécie?")
+                    "para o dia da tatuagem. Qual é o seu nome completo?")
         conv["step"] = "schedule"
         return f"Perfeito! Atendemos {SERVICE_DAYS}. Qual dia e horário você quer reservar?"
 
@@ -186,11 +304,27 @@ def next_reply(conv, text, has_image):
         if not schedule:
             return (f"Me confirma o dia e o horário, por favor: atendemos {SERVICE_DAYS}. "
                     "Exemplo: sábado às 15h.")
-        conv.update(step="payment", schedule=schedule)
+        sched_date = schedule_date(schedule)
+        if schedule_taken(state, schedule, sched_date, exclude_key=key):
+            return (f"A agenda está completa nesse horário ({schedule}). Você pode escolher outro dia/horário. "
+                    f"Me passa outro dia/horário, por favor: {SERVICE_DAYS}.")
+        conv.update(step="name", schedule=schedule, schedule_date=sched_date)
         price = conv["price"]
         return (f"Perfeito, {schedule}! Para confirmar o agendamento, o sinal é de "
                 f"{money(price * DEPOSIT_RATE)} (50% de {money(price)}), e o restante fica "
-                "para o dia da tatuagem. Você prefere pagar via Pix ou em espécie?")
+                "para o dia da tatuagem. Qual é o seu nome completo?")
+
+    if step == "name":
+        if "pix" in t or any(w in t for w in ("espécie", "especie", "dinheiro")):
+            conv.setdefault("client_name", "")
+            conv["step"] = "payment"
+            return next_reply(conv, text, has_image, state, key)
+        name = text.strip(" .,!")[:80]
+        if len(name) < 2:
+            return "Qual é o seu nome completo para eu deixar o agendamento no seu nome?"
+        conv.update(step="payment", client_name=name)
+        return (f"Obrigado, {name.split()[0]}! Para confirmar, o sinal é de "
+                f"{money(conv['price'] * DEPOSIT_RATE)} (50%). Você prefere pagar via Pix ou em espécie?")
 
     if step == "payment":
         deposit = conv["price"] * DEPOSIT_RATE
@@ -210,8 +344,11 @@ def next_reply(conv, text, has_image):
     if step == "awaiting_deposit":
         if has_image or any(w in t for w in ("paguei", "comprovante", "feito", "enviei")):
             conv["step"] = "done"
-            return ("Recebido! Vou confirmar o pagamento do sinal e seu horário fica reservado. "
-                    f"Atendemos {SERVICE_DAYS}. Qualquer dúvida, é só chamar por aqui.")
+            name = conv.get("client_name", "")
+            return ("Recebido! Vou confirmar o pagamento do sinal e seu horário fica reservado"
+                    f"{' no nome de ' + name if name else ''}: {conv.get('schedule', '')}. "
+                    f"Atendemos {SERVICE_DAYS}. Para remarcar ou cancelar, é só falar por aqui. "
+                    + AFTERCARE)
         return "Assim que pagar o sinal, me manda o comprovante por aqui para eu confirmar seu horário."
 
     return "Obrigado! Qualquer dúvida sobre seu agendamento, é só chamar por aqui."
@@ -280,6 +417,74 @@ def process_payload(payload):
                 send_instagram(sender, reply)
 
 
+def daily_summary(day=None):
+    """Resumo do dia: agendamentos de hoje/próximos e alertas pendentes."""
+    day = day or date.today()
+    state = load_state()
+    active = [a for a in state.get("appointments", []) if a.get("status", "active") == "active"]
+    return {
+        "date": day.isoformat(),
+        "appointments_today": [a for a in active if a.get("date") == day.isoformat()],
+        "upcoming": sorted([a for a in active if (a.get("date") or "") > day.isoformat()],
+                            key=lambda a: a.get("date") or ""),
+        "alerts": state.get("alerts", []),
+        "conversations": len(state.get("conversations", {})),
+    }
+
+
+def check_reminders(today=None):
+    """Lembrete ao cliente um dia antes; alerta a Alex no dia do agendamento.
+
+    Limitação real: roda dentro do próprio app. No Render free o serviço dorme
+    após inatividade e o state.json é efêmero (some em restart/redeploy), então
+    lembrete/alerta só saem se o app estiver acordado e o estado tiver sobrevivido.
+    O alerta a Alex vai para ALERT_WHATSAPP_NUMBER se configurado; sem isso fica
+    registrado em /appointments e /resumo-dia (protegidos) e no log.
+    """
+    today = today or date.today()
+    sent = []
+    with LOCK:
+        state = load_state()
+        for appt in state.get("appointments", []):
+            if appt.get("status", "active") != "active" or not appt.get("date"):
+                continue
+            appt_date = date.fromisoformat(appt["date"])
+            name = appt.get("name") or "cliente"
+            if appt_date - timedelta(days=1) == today and not appt.get("reminder_sent"):
+                appt["reminder_sent"] = True
+                text = (f"Olá, {name.split()[0]}! Lembrete do Alex Tattoo: sua tatuagem é amanhã, "
+                        f"{appt.get('schedule', '')}. Qualquer imprevisto, fala por aqui.")
+                try:
+                    (send_whatsapp if appt.get("channel") == "whatsapp" else send_instagram)(appt["client"], text)
+                    sent.append(("reminder", appt["client"]))
+                except Exception as exc:
+                    print(f"falha no lembrete: {exc}")
+            if appt_date == today and not appt.get("day_alert_sent"):
+                appt["day_alert_sent"] = True
+                text = (f"🔔 Hoje tem cliente! {name} — {appt.get('schedule', '')}. "
+                        f"Valor: {money(appt.get('price') or 0)}. Canal: {appt.get('channel')}.")
+                print(f"[alerta Alex] {text}")
+                state.setdefault("alerts", []).append(
+                    {"type": "day_appointment", "message": text, "at": datetime.now().isoformat(timespec="seconds")})
+                if ALERT_WHATSAPP_NUMBER:
+                    try:
+                        send_whatsapp(ALERT_WHATSAPP_NUMBER, text)
+                    except Exception as exc:
+                        print(f"falha no alerta do dia: {exc}")
+                sent.append(("day_alert", appt["client"]))
+        save_state(state)
+    return sent
+
+
+def reminder_loop():
+    while True:
+        try:
+            check_reminders()
+        except Exception as exc:
+            print(f"erro nos lembretes: {exc}")
+        threading.Event().wait(1800)  # a cada 30 min, enquanto o app estiver acordado
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         params = parse_qs(urlparse(self.path).query)
@@ -292,6 +497,12 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif urlparse(self.path).path == "/appointments" and VERIFY_TOKEN and self.headers.get("X-Alert-Token") == VERIFY_TOKEN:
             body = json.dumps(load_state().get("appointments", []), ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+        elif urlparse(self.path).path == "/resumo-dia" and VERIFY_TOKEN and self.headers.get("X-Alert-Token") == VERIFY_TOKEN:
+            body = json.dumps(daily_summary(), ensure_ascii=False).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -328,4 +539,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "8080"))
     print(f"Atendimento automatizado ouvindo na porta {port}")
+    threading.Thread(target=reminder_loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
