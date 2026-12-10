@@ -852,4 +852,17 @@ if __name__ == "__main__":
     port = int(os.getenv("PORT", "8080"))
     print(f"Atendimento automatizado ouvindo na porta {port}")
     threading.Thread(target=reminder_loop, daemon=True).start()
+
+    def _instagram_basic_test_call():
+        if INSTAGRAM_TOKEN:
+            try:
+                req = urllib.request.Request(
+                    "https://graph.instagram.com/me?fields=id,username",
+                    headers={"Authorization": f"Bearer {INSTAGRAM_TOKEN}"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    print(f"instagram_basic test call: {resp.status}")
+            except Exception as exc:
+                print(f"instagram_basic test call falhou: {exc}")
+
+    threading.Thread(target=_instagram_basic_test_call, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
