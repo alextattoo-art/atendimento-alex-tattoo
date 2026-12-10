@@ -515,9 +515,11 @@ def flow_reply(conv, text, has_image, state=None, key=None):
         conv["step"] = "collect"
         if parse_size_cm(text) or has_image or large_piece_kind(text):
             return flow_reply(conv, text, has_image, state, key)
-        return ("Olá! Tudo bem? 😊 "
-                "Para fazer seu orçamento, me manda: a referência da tatuagem, "
-                "o tamanho aproximado em centímetros e a parte do corpo.")
+        return ("Olá! Tudo bem? 😊 Vou iniciar o seu atendimento. "
+                "Caso eu não consiga tirar todas as suas dúvidas, passo o atendimento "
+                "para o Alex te atender. Para fazer seu orçamento, me manda: "
+                "a referência da tatuagem, o tamanho aproximado em centímetros "
+                "e a parte do corpo.")
 
     if step == "collect":
         size = parse_size_cm(text)
