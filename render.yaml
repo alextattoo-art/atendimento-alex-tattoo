@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: atendimento-alex-tattoo
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: META_VERIFY_TOKEN
+        generateValue: true
+      - key: META_APP_SECRET
+        sync: false
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: INSTAGRAM_TOKEN
+        sync: false
+      - key: INSTAGRAM_ACCOUNT_ID
+        value: me
+      - key: PIX_KEY
+        sync: false
+      - key: PIX_BANK
+        value: Nubank
+      - key: STUDIO_ADDRESS
+        sync: false
