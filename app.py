@@ -31,6 +31,17 @@ DEPOSIT_RATE = 0.50
 SERVICE_DAYS = "terça, quinta e sábado, das 14h às 22h"
 # Tabela editável: valor-base por centímetro conforme complexidade.
 PRICE_PER_CM = {"simples": 12, "media": 20, "complexa": 30}
+# Tabela de fechamentos aprovada pelo Alex em 2026-12-09, por complexidade:
+# braço R$ 800–R$ 1.500; costas R$ 2.500–R$ 4.000 (detalhado/realista no teto);
+# antebraço continua no máximo R$ 700.
+CLOSURE_PRICE = {
+    "braco": {"simples": 800, "media": 1200, "complexa": 1500},
+    "costas": {"simples": 2500, "media": 3200, "complexa": 4000},
+}
+# Regra do Alex (2026-12-09): delicada fine line, só traços, sem sombreamento
+# nem pintura, até 10 cm = R$ 120.
+FINE_LINE_PRICE = 120
+FINE_LINE_MAX_CM = 10
 
 VERIFY_TOKEN = os.getenv("META_VERIFY_TOKEN", "")
 APP_SECRET = os.getenv("META_APP_SECRET", "")
@@ -70,19 +81,83 @@ def parse_size_cm(text):
     return float(match.group(1).replace(",", ".")) if match else None
 
 
+def norm(text):
+    normalized = unicodedata.normalize("NFKD", (text or "").lower())
+    return "".join(c for c in normalized if not unicodedata.combining(c))
+
+
 def complexity(text):
-    t = text.lower()
-    if any(w in t for w in ("realismo", "realista", "colorida", "colorido", "detalhe", "sombreado")):
+    t = norm(text)
+    for phrase in ("sem sombreamento", "sem sombreado", "sem pintura", "sem pintar",
+                   "sem cor", "sem preenchimento"):
+        t = t.replace(phrase, "")
+    if any(w in t for w in ("realismo", "realista", "colorida", "colorido", "detalhe",
+                            "detalhad", "sombreado", "sombreamento", "complexa", "complexo")):
         return "complexa"
-    if any(w in t for w in ("simples", "traço fino", "fineline", "minimalista", "escrita", "frase")):
+    if any(w in t for w in ("simples", "traco fino", "fine line", "fineline",
+                            "minimalista", "escrita", "frase")):
         return "simples"
     return "media"
 
 
-def quote(size_cm, text):
+def large_piece_kind(text):
+    """Detecta fechamento de antebraço/braço/costas, com ou sem acento."""
+    t = norm(text)
+    if "antebraco" in t:
+        return "antebraco"
+    if any(w in t for w in ("fechamento de costas", "fechamento das costas",
+                            "fechar as costas", "fechar costas", "costas inteiras",
+                            "costas inteira", "costas toda", "costas todas",
+                            "costas completa", "costas completo")):
+        return "costas"
+    if any(w in t for w in ("fechamento de braco", "fechamento do braco",
+                            "fechar o braco", "fechar braco", "braco inteiro",
+                            "braco inteira", "braco todo", "braco toda",
+                            "braco completo", "braco completa")):
+        return "braco"
+    return None
+
+
+def is_fine_line_delicate(text):
+    """Fine line delicada, só traços, sem sombreamento nem pintura."""
+    t = norm(text)
+    style = any(w in t for w in ("fine line", "fineline", "traco fino", "tracos finos",
+                                 "delicada", "delicado", "so tracos", "somente tracos",
+                                 "apenas tracos"))
+    if not style:
+        return False
+    # "sem sombreamento/pintura" confirma a regra; não pode desqualificar.
+    cleaned = t
+    for phrase in ("sem sombreamento", "sem sombreado", "sem pintura", "sem pintar",
+                   "sem cor", "sem preenchimento"):
+        cleaned = cleaned.replace(phrase, "")
+    shaded_or_painted = any(w in cleaned for w in (
+        "sombreamento", "sombreado", "sombreada", "pintura", "pintado", "pintada",
+        "colorida", "colorido", "preenchimento", "realismo", "realista"))
+    return not shaded_or_painted
+
+
+def quote(size_cm=None, text=""):
+    """Orçamento: fechamentos pela tabela do Alex; demais por cm/complexidade.
+
+    Fechamento de braço/costas não exige cm exato: precifica direto pela
+    tabela conforme a complexidade descrita. Fine line delicada só de traços,
+    sem sombreamento/pintura, até 10 cm = R$ 120; acima disso ou com
+    sombreamento/pintura, volta à tabela normal por cm.
+    """
+    kind = large_piece_kind(text)
+    if not kind and size_cm and size_cm <= FINE_LINE_MAX_CM and is_fine_line_delicate(text):
+        return FINE_LINE_PRICE
+    if kind in CLOSURE_PRICE:
+        return CLOSURE_PRICE[kind][complexity(text)]
+    if kind == "antebraco":
+        if not size_cm:
+            return FOREARM_MAX
+        return max(MIN_PRICE, min(round(size_cm * PRICE_PER_CM[complexity(text)] / 10) * 10,
+                                  FOREARM_MAX))
+    if not size_cm:
+        return None
     price = size_cm * PRICE_PER_CM[complexity(text)]
-    if "antebraço" in text.lower() or "antebraco" in text.lower():
-        price = min(price, FOREARM_MAX)
     return max(MIN_PRICE, round(price / 10) * 10)
 
 
@@ -138,11 +213,6 @@ def schedule_taken(state, schedule, sched_date, exclude_key=None):
 AFTERCARE = ("Cuidados pós-tatuagem: mantenha o curativo pelo tempo orientado, lave com água e "
              "sabão neutro sem esfregar, seque com papel toalha, hidrate com a pomada indicada, "
              "não coce nem tire casquinhas, evite sol, piscina, mar e sauna durante a cicatrização.")
-
-
-def norm(text):
-    normalized = unicodedata.normalize("NFKD", (text or "").lower())
-    return "".join(c for c in normalized if not unicodedata.combining(c))
 
 
 def wants_human(text):
@@ -341,7 +411,7 @@ def _actionable(conv, text, has_image):
     t = norm(text)
     step = conv.get("step", "start")
     if step in ("start", "collect"):
-        return bool(parse_size_cm(text) or has_image)
+        return bool(parse_size_cm(text) or has_image or large_piece_kind(text))
     if step in ("quoted", "schedule", "reschedule"):
         if parse_schedule(text):
             return True
@@ -443,7 +513,7 @@ def flow_reply(conv, text, has_image, state=None, key=None):
 
     if step == "start":
         conv["step"] = "collect"
-        if parse_size_cm(text) or has_image:
+        if parse_size_cm(text) or has_image or large_piece_kind(text):
             return flow_reply(conv, text, has_image, state, key)
         return ("Olá! Sou o atendimento automatizado do Alex Tattoo. "
                 "Para fazer seu orçamento, me manda: a referência da tatuagem, "
@@ -455,12 +525,20 @@ def flow_reply(conv, text, has_image, state=None, key=None):
             conv["has_reference"] = True
         if size:
             conv["size_cm"] = size
-            conv["description"] = text
-        if not conv.get("size_cm"):
+        # Acumula a descrição entre mensagens (ex.: fechamento citado antes,
+        # referência/tamanho depois) para precificar sem travar pedindo cm.
+        if text.strip():
+            conv["description"] = (conv.get("description", "") + " " + text).strip()
+        description = conv.get("description", text)
+        kind = large_piece_kind(description)
+        if not kind and not conv.get("size_cm"):
             return "Recebido! Qual o tamanho aproximado em centímetros e em qual parte do corpo você quer fazer?"
-        price = quote(conv["size_cm"], conv.get("description", text))
+        price = quote(conv.get("size_cm"), description)
         conv.update(step="quoted", price=price)
-        return (f"Para esse tamanho, o orçamento fica em {money(price)}. "
+        label = {"costas": "Para fechamento de costas",
+                 "braco": "Para fechamento de braço",
+                 "antebraco": "Para fechamento de antebraço"}.get(kind, "Para esse tamanho")
+        return (f"{label}, o orçamento fica em {money(price)}. "
                 f"Atendemos {SERVICE_DAYS}. Quer reservar um horário? "
                 "O agendamento é confirmado mediante pagamento de 50% do valor do trabalho.")
 
