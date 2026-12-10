@@ -534,7 +534,20 @@ def flow_reply(conv, text, has_image, state=None, key=None):
         description = conv.get("description", text)
         kind = large_piece_kind(description)
         if not kind and not conv.get("size_cm"):
-            return "Recebido! Qual o tamanho aproximado em centímetros e em qual parte do corpo você quer fazer?"
+            if any(w in t for w in ("nao sei", "sem ideia", "nao tenho ideia")):
+                return ("Sem problema! Não precisa ser exato. Me diz mais ou menos: "
+                        "é pequena (até uns 5 cm, tamanho de uma moeda), média (uns 10 cm, "
+                        "tamanho da palma da mão) ou grande (15 cm ou mais)? "
+                        "E em qual parte do corpo você quer fazer?")
+            for words, cm in ((("palma da mao",), 10),
+                              (("cartao",), 8), (("celular",), 15),
+                              (("moeda",), 5), (("pequena", "pequenina"), 5),
+                              (("media",), 10), (("grande",), 15)):
+                if any(w in t for w in words):
+                    conv["size_cm"] = cm
+                    break
+            if not conv.get("size_cm"):
+                return "Recebido! Qual o tamanho aproximado em centímetros e em qual parte do corpo você quer fazer?"
         price = quote(conv.get("size_cm"), description)
         conv.update(step="quoted", price=price)
         label = {"costas": "Para fechamento de costas",
