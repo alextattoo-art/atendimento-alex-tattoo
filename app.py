@@ -140,12 +140,127 @@ AFTERCARE = ("Cuidados pós-tatuagem: mantenha o curativo pelo tempo orientado, 
              "não coce nem tire casquinhas, evite sol, piscina, mar e sauna durante a cicatrização.")
 
 
-def wants_human(text):
+def norm(text):
     normalized = unicodedata.normalize("NFKD", (text or "").lower())
-    normalized = "".join(c for c in normalized if not unicodedata.combining(c))
-    return any(w in normalized for w in (
+    return "".join(c for c in normalized if not unicodedata.combining(c))
+
+
+def wants_human(text):
+    return any(w in norm(text) for w in (
         "falar com humano", "falar com o alex", "falar com alex", "atendente humano",
-        "falar com uma pessoa", "quero falar com voce", "reclamacao", "reclamar"))
+        "falar com uma pessoa", "quero falar com voce", "falar com atendente"))
+
+
+def serious_complaint(text):
+    """Só reclamação grave chama o Alex de imediato (último caso)."""
+    return any(w in norm(text) for w in (
+        "reclamacao", "quero reclamar", "dinheiro de volta", "reembolso", "procon",
+        "processo", "denuncia", "me enganaram", "golpe", "pessimo atendimento"))
+
+
+def faq_answer(conv, text):
+    """Dúvidas frequentes respondidas pelo próprio agente, sem chamar o Alex.
+
+    Retorna (tema, resposta) ou None. Não inventa regra do estúdio que o Alex
+    não confirmou (endereço, idade mínima, retoque gratuito, parcelamento).
+    """
+    t = norm(text)
+    price = conv.get("price")
+    if any(w in t for w in ("cobertura", "cobrir", "reformar", "reforma", "tatuagem antiga",
+                            "por cima de outra", "cover up", "coverup")):
+        return ("cobertura", "Consigo orçar cobertura/reforma por aqui: me manda uma foto da "
+                "tatuagem atual, o tamanho aproximado que você quer e a referência do desenho novo, "
+                "que eu avalio no orçamento o que dá para cobrir.")
+    if any(w in t for w in ("retoque", "retocar")):
+        return ("retoque", "Sobre retoque: as condições são confirmadas com o Alex depois da "
+                "cicatrização completa, avaliando como a tatuagem ficou. Não consigo prometer "
+                "gratuidade por aqui, mas deixo tudo registrado no seu atendimento.")
+    if any(w in t for w in ("alergia", "alergico", "alergica", "pele sensivel", "dermatite",
+                            "eczema", "queloide")):
+        return ("alergia", "Se você tem alergia ou pele sensível, me avisa aqui no atendimento e "
+                "conta o histórico (pigmentos, metais, pomadas). Em caso de alergia conhecida ou "
+                "problema de pele, o mais seguro é procurar orientação médica antes de tatuar; "
+                "não consigo fazer diagnóstico por aqui.")
+    if any(w in t for w in ("idade minima", "menor de idade", "quantos anos precisa",
+                            "pode menor", "tenho 1", "sou menor")):
+        return ("idade", "Sobre idade: se você for menor de idade, a gente confirma a regra e a "
+                "autorização do responsável na hora de fechar a reserva, antes de confirmar o "
+                "horário. Me confirma sua idade por aqui que eu deixo anotado.")
+    if any(w in t for w in ("acompanhante", "levar alguem", "ir acompanhado", "ir acompanhada",
+                            "posso levar meu", "posso levar minha")):
+        return ("acompanhante", "Se for trazer acompanhante, me avisa na reserva para confirmarmos "
+                "o espaço no estúdio. Durante a sessão, o acompanhante aguarda sem atrapalhar o trabalho.")
+    if any(w in t for w in ("o que levar", "devo levar", "preciso levar", "comer antes",
+                            "posso comer", "jejum", "o que comer", "beber antes")):
+        return ("preparo", "Antes da sessão: coma bem, se hidrate e descanse; evite álcool na "
+                "véspera. Venha com roupa confortável que deixe o local da tatuagem acessível.")
+    if any(w in t for w in ("quanto tempo demora", "tempo de sessao", "duracao da sessao",
+                            "demora quanto", "quantas horas", "tempo demora")):
+        return ("tempo", "O tempo de sessão depende do tamanho, do detalhe e do local: peças "
+                "pequenas costumam ser mais rápidas e peças grandes podem levar horas ou mais de "
+                "uma sessão. A estimativa final a gente fecha junto com o desenho, sem promessa de tempo exato.")
+    if any(w in t for w in ("cicatriz", "cuidados", "pos-tatuagem", "pomada", "curativo")):
+        return ("cuidados", AFTERCARE + " O tempo de cicatrização varia de pessoa para pessoa e "
+                "do tamanho da tatuagem.")
+    if any(w in t for w in ("doi", "dor", "machuca", "anestesia")):
+        return ("dor", "A dor varia conforme a pessoa, o local do corpo e o tamanho: para a "
+                "maioria é um incômodo suportável. Se durante a sessão precisar de uma pausa, é só "
+                "falar. Sobre anestesia, não consigo prometer por aqui; a gente confirma antes da reserva.")
+    if any(w in t for w in ("endereco", "onde fica", "localizacao", "como chego", "onde e o estudio")):
+        if STUDIO_ADDRESS:
+            return ("endereco", f"O estúdio fica em: {STUDIO_ADDRESS}.")
+        return ("endereco", "O endereço exato do estúdio eu te confirmo ao fechar a reserva, "
+                "para você se programar certinho.")
+    if any(w in t for w in ("como funciona o sinal", "precisa de sinal", "sinal de 50",
+                            "para que serve o sinal", "entrada para reservar")):
+        extra = f" No seu caso, o sinal é de {money(price * DEPOSIT_RATE)}." if price else ""
+        return ("sinal", "O sinal é 50% do valor e é ele que confirma e reserva seu horário; "
+                "os outros 50% você paga no dia da tatuagem. Pode ser via Pix (te passo a chave "
+                "e você manda o comprovante por aqui) ou em espécie, indo ao estúdio antes entregar "
+                f"o sinal. Sem o sinal, o horário não fica reservado.{extra}")
+    if any(w in t for w in ("formas de pagamento", "forma de pagamento", "aceita cartao",
+                            "aceita pix", "parcela", "parcelamento", "divide no cartao",
+                            "cartao de credito", "cartao de debito", "como posso pagar",
+                            "como pago", "pagamento")):
+        extra = f" Seu orçamento está em {money(price)} e o sinal é de {money(price * DEPOSIT_RATE)}." if price else ""
+        return ("pagamento", "Aceitamos todas as formas de pagamento. Para reservar, o sinal é de "
+                "50% do valor e o restante fica para o dia da tatuagem. Em orçamentos acima de "
+                "R$ 300, consigo 20% de desconto no pagamento à vista, se você pedir. Sobre "
+                f"parcelar o restante, confirmamos as condições ao fechar.{extra}")
+    if any(w in t for w in ("quais dias", "que dias", "dias de atendimento", "horario de funcionamento",
+                            "que horas abre", "que horas atende", "atende domingo", "atende segunda",
+                            "atende sexta", "atende quarta", "funcionamento")):
+        return ("dias", f"Atendemos {SERVICE_DAYS}. É só escolher um desses dias e um horário "
+                "entre 14h e 22h para reservar.")
+    return None
+
+
+def pending_prompt(conv):
+    """Pergunta pendente do fluxo, retomada depois de responder uma dúvida."""
+    step = conv.get("step", "start")
+    if step in ("start", "collect"):
+        return ("Para fazer seu orçamento, me manda: a referência da tatuagem, o tamanho "
+                "aproximado em centímetros e a parte do corpo.")
+    if step == "quoted":
+        return (f"Seu orçamento está em {money(conv.get('price') or 0)}. Quer reservar um horário? "
+                f"Atendemos {SERVICE_DAYS} e o agendamento é confirmado com o sinal de 50%.")
+    if step == "schedule":
+        return f"Qual dia e horário você quer reservar? Atendemos {SERVICE_DAYS}. Exemplo: sábado às 15h."
+    if step == "name":
+        return "Qual é o seu nome completo para eu deixar o agendamento no seu nome?"
+    if step == "payment":
+        return (f"Para confirmar, o sinal é de {money((conv.get('price') or 0) * DEPOSIT_RATE)} (50%). "
+                "Você prefere pagar via Pix ou em espécie?")
+    if step == "awaiting_deposit":
+        return "Assim que pagar o sinal, me manda o comprovante por aqui para eu confirmar seu horário."
+    if step == "reschedule":
+        return f"Para qual dia e horário você quer remarcar? Atendemos {SERVICE_DAYS}."
+    if step == "done":
+        return (f"Seu horário segue reservado: {conv.get('schedule', '')}. "
+                "Para remarcar ou cancelar, é só falar por aqui.")
+    if step == "cancelled":
+        return "Se quiser, é só pedir um novo orçamento por aqui."
+    return "Qualquer outra dúvida, é só chamar por aqui."
 
 
 def is_quote_request(text):
@@ -214,17 +329,93 @@ def handle_message(channel, user_id, text, has_image=False):
         return reply
 
 
+def _is_question(text):
+    t = norm(text).strip()
+    return "?" in text or t.startswith((
+        "como", "qual", "quais", "quando", "onde", "posso", "aceita", "voces", "voce",
+        "tem como", "da pra", "e possivel", "precisa", "quanto tempo"))
+
+
+def _actionable(conv, text, has_image):
+    """A mensagem traz o dado que o passo atual espera (avança o fluxo)?"""
+    t = norm(text)
+    step = conv.get("step", "start")
+    if step in ("start", "collect"):
+        return bool(parse_size_cm(text) or has_image)
+    if step in ("quoted", "schedule", "reschedule"):
+        if parse_schedule(text):
+            return True
+        return step == "quoted" and any(w in t for w in ("desconto", "melhorar", "abaixa", "mais barato"))
+    if step in ("name", "payment"):
+        if any(w in t for w in ("aceita", "posso pagar", "formas", "parcela", "cartao")):
+            return False  # é dúvida sobre pagamento, não a escolha
+        return "pix" in t or any(w in t for w in ("especie", "dinheiro", "pessoalmente"))
+    if step == "awaiting_deposit":
+        return has_image or any(w in t for w in ("paguei", "comprovante", "feito", "enviei"))
+    if step == "done":
+        return any(w in t for w in ("cancelar", "cancela", "desmarcar", "remarcar", "remarca"))
+    return False
+
+
 def next_reply(conv, text, has_image, state=None, key=None):
+    """Atendimento de ponta a ponta: tira as dúvidas e só chama o Alex em último caso.
+
+    Dúvida frequente é respondida sem perder o passo atual (retoma a pergunta
+    pendente). 'Quero falar com o Alex' primeiro tenta resolver por aqui; só
+    vira alerta com insistência repetida, reclamação grave ou dúvida fora do
+    escopo repetida.
+    """
+    state = state if state is not None else {"conversations": {}, "appointments": []}
+    if serious_complaint(text):
+        conv["human_alert"] = True
+        return ("Sinto muito pelo transtorno. Já avisei o Alex para falar com você por aqui "
+                "e resolver isso pessoalmente.")
+    if wants_human(text):
+        conv["human_requests"] = conv.get("human_requests", 0) + 1
+        if conv["human_requests"] >= 2:
+            conv["human_alert"] = True
+            return ("Entendido! Já avisei o Alex para falar com você por aqui. "
+                    "Assim que ele puder, responde nesta conversa.")
+        if conv.get("step") == "start":
+            conv["step"] = "collect"
+        return ("Consigo resolver por aqui mesmo, sem você precisar esperar: faço seu orçamento, "
+                "tiro suas dúvidas e já deixo seu horário reservado. Me conta o que você precisa.\n\n"
+                + pending_prompt(conv))
+    faq = faq_answer(conv, text)
+    actionable = _actionable(conv, text, has_image)
+    if faq and not actionable:
+        if conv.get("step") == "start":
+            conv["step"] = "collect"
+        return faq[1] + "\n\n" + pending_prompt(conv)
+    if faq and actionable:
+        reply = flow_reply(conv, text, has_image, state, key)
+        if faq[0] == "cuidados" and AFTERCARE in reply:
+            return reply
+        return faq[1] + "\n\n" + reply
+    if _is_question(text) and not actionable and conv.get("step") != "done" \
+            and not any(w in norm(text) for w in ("quanto custa", "qual o valor", "qual valor", "preco")):
+        conv["unknown_doubts"] = conv.get("unknown_doubts", 0) + 1
+        if conv["unknown_doubts"] >= 2:
+            conv["human_alert"] = True
+            return ("Essa eu não consigo resolver por aqui, então já avisei o Alex para te "
+                    "responder nesta conversa. Enquanto isso, sigo com seu orçamento.\n\n"
+                    + pending_prompt(conv))
+        if conv.get("step") in ("start", "name"):
+            if conv.get("step") == "start":
+                conv["step"] = "collect"
+            return ("Consigo te ajudar por aqui com orçamento, pagamento, horários, sinal e "
+                    "cuidados da tatuagem.\n\n" + pending_prompt(conv))
+        reply = flow_reply(conv, text, has_image, state, key)
+        return ("Consigo te ajudar por aqui com orçamento, pagamento, horários, sinal e "
+                "cuidados da tatuagem.\n\n" + reply)
+    return flow_reply(conv, text, has_image, state, key)
+
+
+def flow_reply(conv, text, has_image, state=None, key=None):
     t = text.lower().strip()
     step = conv.get("step", "start")
     state = state if state is not None else {"conversations": {}, "appointments": []}
 
-    if wants_human(text):
-        conv["human_alert"] = True
-        return ("Entendido! Já avisei o Alex para falar com você por aqui. "
-                "Assim que ele puder, responde nesta conversa.")
-    if any(w in t for w in ("cuidados", "pos-tatuagem", "pós-tatuagem", "cicatriz")):
-        return AFTERCARE
     if step == "done" and any(w in t for w in ("cancelar", "cancela", "desmarcar")):
         conv["step"] = "cancelled"
         return ("Seu agendamento foi cancelado por aqui. Sobre o sinal já pago, o Alex confirma "
@@ -253,7 +444,7 @@ def next_reply(conv, text, has_image, state=None, key=None):
     if step == "start":
         conv["step"] = "collect"
         if parse_size_cm(text) or has_image:
-            return next_reply(conv, text, has_image, state, key)
+            return flow_reply(conv, text, has_image, state, key)
         return ("Olá! Sou o atendimento automatizado do Alex Tattoo. "
                 "Para fazer seu orçamento, me manda: a referência da tatuagem, "
                 "o tamanho aproximado em centímetros e a parte do corpo.")
@@ -318,7 +509,7 @@ def next_reply(conv, text, has_image, state=None, key=None):
         if "pix" in t or any(w in t for w in ("espécie", "especie", "dinheiro")):
             conv.setdefault("client_name", "")
             conv["step"] = "payment"
-            return next_reply(conv, text, has_image, state, key)
+            return flow_reply(conv, text, has_image, state, key)
         name = text.strip(" .,!")[:80]
         if len(name) < 2:
             return "Qual é o seu nome completo para eu deixar o agendamento no seu nome?"
