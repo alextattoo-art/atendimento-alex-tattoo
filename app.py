@@ -754,6 +754,27 @@ def reminder_loop():
         threading.Event().wait(1800)  # a cada 30 min, enquanto o app estiver acordado
 
 
+PRIVACY_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">
+<title>Política de Privacidade - Alex Tattoo</title></head><body>
+<h1>Política de Privacidade - Atendimento Alex Tattoo</h1>
+<p>Este aplicativo atende clientes do estúdio Alex Tattoo pelo Direct do Instagram
+(@alex_tattoo_oficial) somente quando o cliente pede um orçamento de tatuagem.</p>
+<h2>Dados utilizados</h2>
+<p>Utilizamos o nome de usuário, o conteúdo das mensagens enviadas pelo cliente e as
+informações do orçamento e agendamento (referência, tamanho, local do corpo, dia e
+horário escolhidos) apenas para responder ao cliente, passar o orçamento e confirmar
+o agendamento.</p>
+<h2>Compartilhamento</h2>
+<p>Não vendemos nem compartilhamos os dados com terceiros para publicidade. Os dados
+são processados na hospedagem do aplicativo e nas plataformas da Meta.</p>
+<h2>Retenção e exclusão</h2>
+<p>Os dados da conversa são mantidos apenas pelo tempo necessário ao atendimento.
+Para solicitar a exclusão dos seus dados, entre em contato pelo Direct
+@alex_tattoo_oficial ou pelo telefone +55 81 99740-3023.</p>
+<p>Alex Tattoo - R. Antonio Alves da Cunha, 28, Cabo de Santo Agostinho, PE, Brasil.</p>
+</body></html>"""
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         params = parse_qs(urlparse(self.path).query)
@@ -780,6 +801,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"ok")
+        elif urlparse(self.path).path in ("/privacidade", "/privacy"):
+            body = PRIVACY_HTML.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+        elif urlparse(self.path).path == "/test-instagram-basic" and VERIFY_TOKEN and self.headers.get("X-Alert-Token") == VERIFY_TOKEN:
+            result = {"ok": False}
+            if INSTAGRAM_TOKEN:
+                try:
+                    req = urllib.request.Request(
+                        "https://graph.instagram.com/me?fields=id,username",
+                        headers={"Authorization": f"Bearer {INSTAGRAM_TOKEN}"})
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        result = {"ok": True, "data": json.loads(resp.read() or b"{}")}
+                except Exception as exc:
+                    result = {"ok": False, "error": str(exc)}
+            body = json.dumps(result, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self.send_response(403)
             self.end_headers()
