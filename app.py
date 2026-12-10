@@ -11,6 +11,7 @@ import json
 import os
 import re
 import threading
+import unicodedata
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -40,12 +41,13 @@ INSTAGRAM_ACCOUNT_ID = os.getenv("INSTAGRAM_ACCOUNT_ID", "me")
 PIX_KEY = os.getenv("PIX_KEY", "")
 PIX_BANK = os.getenv("PIX_BANK", "Nubank")
 STUDIO_ADDRESS = os.getenv("STUDIO_ADDRESS", "")
+ALERT_WHATSAPP_NUMBER = os.getenv("ALERT_WHATSAPP_NUMBER", "")
 
 
 def load_state():
     if STATE_FILE.exists():
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    return {"conversations": {}, "processed": []}
+    return {"conversations": {}, "processed": [], "appointments": []}
 
 
 def save_state(state):
@@ -77,13 +79,56 @@ def quote(size_cm, text):
     return max(MIN_PRICE, round(price / 10) * 10)
 
 
+def parse_schedule(text):
+    """Extrai dia (terça/quinta/sábado) e horário (14h-22h) da mensagem."""
+    normalized = unicodedata.normalize("NFKD", (text or "").lower())
+    normalized = "".join(c for c in normalized if not unicodedata.combining(c))
+    day = next((d for d in ("terca", "quinta", "sabado") if d in normalized), None)
+    m = re.search(r"\b(1[4-9]|2[0-2])(?:[:h]([0-5]\d)?)?\b", normalized)
+    if not day or not m:
+        return None
+    hour = int(m.group(1)); minute = int(m.group(2) or 0)
+    label = {"terca": "terça-feira", "quinta": "quinta-feira", "sabado": "sábado"}[day]
+    return f"{label} às {hour:02d}:{minute:02d}"
+
+
+def is_quote_request(text):
+    """O agente só atua quando a pessoa fala em orçamento de tatuagem."""
+    normalized = unicodedata.normalize("NFKD", (text or "").lower())
+    normalized = "".join(c for c in normalized if not unicodedata.combining(c))
+    return any(w in normalized for w in ("orcamento", "tatuagem", "tattoo", "tatuar", "quanto custa", "qual o valor", "qual valor"))
+
+
 def handle_message(channel, user_id, text, has_image=False):
     """Máquina de estados do atendimento. Retorna a resposta ao cliente."""
     key = f"{channel}:{user_id}"
     with LOCK:
         state = load_state()
-        conv = state["conversations"].setdefault(key, {"step": "start"})
+        conv = state["conversations"].get(key)
+        if conv is not None and conv.get("step") == "done" and is_quote_request(text):
+            conv = state["conversations"][key] = {"step": "start"}
+        if conv is None:
+            if not is_quote_request(text):
+                return None
+            conv = state["conversations"][key] = {"step": "start"}
         reply = next_reply(conv, text or "", has_image)
+        if conv.get("step") == "done" and not conv.get("alerted"):
+            conv["alerted"] = True
+            appointment = {
+                "channel": channel, "client": user_id,
+                "schedule": conv.get("schedule", "dia/horário a confirmar"),
+                "price": conv.get("price"), "description": conv.get("description", ""),
+            }
+            state.setdefault("appointments", []).append(appointment)
+            alert = (f"🔔 Cliente agendado! {appointment['schedule']}. "
+                     f"Valor: {money(appointment['price'] or 0)} (sinal de 50% recebido). "
+                     f"Canal: {channel}.")
+            print(f"[alerta Alex] {alert}")
+            if ALERT_WHATSAPP_NUMBER:
+                try:
+                    send_whatsapp(ALERT_WHATSAPP_NUMBER, alert)
+                except Exception as exc:
+                    print(f"falha no alerta: {exc}")
         save_state(state)
         return reply
 
@@ -94,6 +139,8 @@ def next_reply(conv, text, has_image):
 
     if step == "start":
         conv["step"] = "collect"
+        if parse_size_cm(text) or has_image:
+            return next_reply(conv, text, has_image)
         return ("Olá! Sou o atendimento automatizado do Alex Tattoo. "
                 "Para fazer seu orçamento, me manda: a referência da tatuagem, "
                 "o tamanho aproximado em centímetros e a parte do corpo.")
@@ -118,18 +165,32 @@ def next_reply(conv, text, has_image):
         wants_discount = any(w in t for w in ("desconto", "melhorar", "abaixa", "mais barato"))
         if wants_discount and price > DISCOUNT_THRESHOLD:
             discounted = round(price * (1 - DISCOUNT_RATE))
-            conv.update(step="payment", price=discounted)
+            conv.update(step="schedule", price=discounted)
             return (f"Consigo fazer {money(discounted)} com 20% de desconto no pagamento à vista. "
-                    f"Para confirmar, o sinal é de {money(discounted * DEPOSIT_RATE)} (50%). "
-                    "Você prefere pagar via Pix ou em espécie?")
+                    f"Atendemos {SERVICE_DAYS}. Qual dia e horário você quer reservar?")
         if wants_discount:
             return (f"Esse valor já está no melhor preço que consigo fazer: {money(price)}. "
                     f"Para confirmar o horário, o sinal é de {money(price * DEPOSIT_RATE)} (50%). "
                     "Você prefere pagar via Pix ou em espécie?")
-        conv["step"] = "payment"
-        return (f"Perfeito! Para confirmar o agendamento, o sinal é de {money(price * DEPOSIT_RATE)} "
-                f"(50% de {money(price)}), e o restante fica para o dia da tatuagem. "
-                "Você prefere pagar via Pix ou em espécie?")
+        schedule = parse_schedule(text)
+        if schedule:
+            conv.update(step="payment", schedule=schedule)
+            return (f"Perfeito, {schedule}! Para confirmar o agendamento, o sinal é de "
+                    f"{money(price * DEPOSIT_RATE)} (50% de {money(price)}), e o restante fica "
+                    "para o dia da tatuagem. Você prefere pagar via Pix ou em espécie?")
+        conv["step"] = "schedule"
+        return f"Perfeito! Atendemos {SERVICE_DAYS}. Qual dia e horário você quer reservar?"
+
+    if step == "schedule":
+        schedule = parse_schedule(text)
+        if not schedule:
+            return (f"Me confirma o dia e o horário, por favor: atendemos {SERVICE_DAYS}. "
+                    "Exemplo: sábado às 15h.")
+        conv.update(step="payment", schedule=schedule)
+        price = conv["price"]
+        return (f"Perfeito, {schedule}! Para confirmar o agendamento, o sinal é de "
+                f"{money(price * DEPOSIT_RATE)} (50% de {money(price)}), e o restante fica "
+                "para o dia da tatuagem. Você prefere pagar via Pix ou em espécie?")
 
     if step == "payment":
         deposit = conv["price"] * DEPOSIT_RATE
@@ -206,7 +267,8 @@ def process_payload(payload):
                     continue
                 text = msg.get("text", {}).get("body", "")
                 reply = handle_message("whatsapp", msg["from"], text, msg.get("type") == "image")
-                send_whatsapp(msg["from"], reply)
+                if reply:
+                    send_whatsapp(msg["from"], reply)
         # Instagram Messaging API
         for event in entry.get("messaging", []):
             msg = event.get("message", {})
@@ -214,7 +276,8 @@ def process_payload(payload):
                 continue
             sender = event["sender"]["id"]
             reply = handle_message("instagram", sender, msg.get("text", ""), bool(msg.get("attachments")))
-            send_instagram(sender, reply)
+            if reply:
+                send_instagram(sender, reply)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -225,6 +288,12 @@ class Handler(BaseHTTPRequestHandler):
                 and params.get("hub.verify_token") == [VERIFY_TOKEN]):
             body = params.get("hub.challenge", [""])[0].encode()
             self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+        elif urlparse(self.path).path == "/appointments" and VERIFY_TOKEN and self.headers.get("X-Alert-Token") == VERIFY_TOKEN:
+            body = json.dumps(load_state().get("appointments", []), ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(body)
         elif urlparse(self.path).path == "/health":
